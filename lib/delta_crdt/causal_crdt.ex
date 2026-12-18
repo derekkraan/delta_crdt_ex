@@ -31,7 +31,7 @@ defmodule DeltaCrdt.CausalCrdt do
       defstruct(
         continuation: nil,
         dots: nil,
-        cloud: nil,
+        cloud: MapSet.new(),
         originator: nil,
         from: nil,
         to: nil,
@@ -340,8 +340,10 @@ defmodule DeltaCrdt.CausalCrdt do
     Map.put(state, :neighbour_monitors, new_neighbour_monitors)
   end
 
+  # A replica on the previous version sends a Diff without the `cloud` and `truncated`
+  # fields (e.g. during a rolling deploy): fill them in with their defaults.
   defp reverse_diff(%Diff{} = diff) do
-    %{diff | from: diff.to, to: diff.from}
+    %{struct(Diff, Map.from_struct(diff)) | from: diff.to, to: diff.from}
   end
 
   defp send_diff_continue(diff) do

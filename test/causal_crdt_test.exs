@@ -121,6 +121,30 @@ defmodule CausalCrdtTest do
       assert expected == DeltaCrdt.to_map(context.c1)
       assert expected == DeltaCrdt.to_map(context.c2)
     end
+
+    test "accepts a diff from a replica on the previous version" do
+      {:ok, c1} = DeltaCrdt.start_link(AWLWWMap, sync_interval: 50, max_sync_size: 1)
+      DeltaCrdt.merge(c1, Map.new(1..100, &{&1, &1}))
+
+      {:continue, continuation} =
+        MerkleMap.new() |> MerkleMap.update_hashes() |> MerkleMap.prepare_partial_diff(8)
+
+      # the previous version's Diff has no `cloud` or `truncated` fields
+      old_diff =
+        %DeltaCrdt.CausalCrdt.Diff{
+          continuation: continuation,
+          dots: %{},
+          from: self(),
+          to: c1,
+          originator: self()
+        }
+        |> Map.drop([:cloud, :truncated])
+
+      send(c1, {:diff, old_diff})
+
+      assert_receive {tag, _diff} when tag in [:diff, :ack_diff]
+      assert Process.alive?(c1)
+    end
   end
 
   test "synchronization is directional, diffs are sent TO neighbours" do
