@@ -35,7 +35,8 @@ defmodule DeltaCrdt.CausalCrdt do
         originator: nil,
         from: nil,
         to: nil,
-        truncated: false
+        truncated: false,
+        last_hop_by: nil
       )
   )
 
@@ -94,13 +95,16 @@ defmodule DeltaCrdt.CausalCrdt do
     {:noreply, %{state | outstanding_syncs: Map.delete(state.outstanding_syncs, to)}}
   end
 
-  def handle_info({:diff, diff, keys}, state) do
-    new_state = update_state_with_delta(state, diff, keys)
+  def handle_info({:diff, delta, keys}, state) do
+    # A delta from a replica on the previous version has no `partial` flag, and that
+    # version doesn't tell us when it truncated the diff: assume it did.
+    delta = Map.put_new(delta, :partial, true)
+    new_state = update_state_with_delta(state, delta, keys)
     {:noreply, new_state}
   end
 
   def handle_info({:diff, diff}, state) do
-    diff = reverse_diff(diff)
+    {diff, previous_version?} = receive_diff(diff, state)
 
     new_merkle_map = MerkleMap.update_hashes(state.merkle_map)
 
@@ -113,7 +117,7 @@ defmodule DeltaCrdt.CausalCrdt do
           | continuation: truncated_continuation,
             truncated: diff.truncated or truncated_continuation != continuation
         }
-        |> send_diff_continue()
+        |> send_diff_continue(state)
 
       {:ok, []} ->
         ack_diff(diff)
@@ -121,7 +125,7 @@ defmodule DeltaCrdt.CausalCrdt do
       {:ok, keys} ->
         truncated_keys = truncate(keys, state.max_sync_size)
         diff = %{diff | truncated: diff.truncated or truncated_keys != keys}
-        send_diff(diff, truncated_keys, state)
+        send_diff(diff, truncated_keys, previous_version?, state)
         ack_diff(diff)
     end
 
@@ -129,9 +133,9 @@ defmodule DeltaCrdt.CausalCrdt do
   end
 
   def handle_info({:get_diff, diff, keys}, state) do
-    diff = reverse_diff(diff)
+    {diff, previous_version?} = receive_diff(diff, state)
 
-    send(diff.to, {:diff, delta_for_keys(diff, keys, state), keys})
+    send(diff.to, {:diff, delta_for_keys(diff, keys, previous_version?, state), keys})
 
     ack_diff(diff)
     {:noreply, state}
@@ -285,7 +289,8 @@ defmodule DeltaCrdt.CausalCrdt do
       dots: state.crdt_state.dots,
       cloud: Map.get(state.crdt_state, :cloud, MapSet.new()),
       from: self(),
-      originator: self()
+      originator: self(),
+      last_hop_by: state.node_id
     }
 
     new_outstanding_syncs =
@@ -346,28 +351,47 @@ defmodule DeltaCrdt.CausalCrdt do
     %{struct(Diff, Map.from_struct(diff)) | from: diff.to, to: diff.from}
   end
 
-  defp send_diff_continue(diff) do
-    send(diff.to, {:diff, diff})
+  # We stamp every hop of a sync with our node_id. A replica on the previous version leaves
+  # the stamp alone, so when it's missing or still ours, the peer is on the previous
+  # version. That version truncates diffs without setting `truncated`: assume it did.
+  defp receive_diff(diff, state) do
+    diff = reverse_diff(diff)
+    previous_version? = diff.last_hop_by in [nil, state.node_id]
+    {%{diff | truncated: diff.truncated or previous_version?}, previous_version?}
   end
 
-  defp send_diff(diff, keys, state) do
+  defp send_diff_continue(diff, state) do
+    send(diff.to, {:diff, %{diff | last_hop_by: state.node_id}})
+  end
+
+  defp send_diff(diff, keys, previous_version?, state) do
     if diff.originator == diff.to do
-      send(diff.to, {:get_diff, diff, keys})
+      send(diff.to, {:get_diff, %{diff | last_hop_by: state.node_id}, keys})
     else
-      send(diff.to, {:diff, delta_for_keys(diff, keys, state), keys})
+      send(diff.to, {:diff, delta_for_keys(diff, keys, previous_version?, state), keys})
     end
   end
 
   # When the diff was truncated the receiver only gets some of the differing keys, so it
   # mustn't adopt our causal context as a whole: mark the delta as partial.
-  defp delta_for_keys(diff, keys, state) do
-    state.crdt_state
-    |> Map.merge(%{
-      dots: diff.dots,
-      cloud: diff.cloud,
-      value: Map.take(state.crdt_state.value, keys)
-    })
-    |> Map.put(:partial, diff.truncated)
+  defp delta_for_keys(diff, keys, previous_version?, state) do
+    delta =
+      state.crdt_state
+      |> Map.merge(%{
+        dots: diff.dots,
+        cloud: diff.cloud,
+        value: Map.take(state.crdt_state.value, keys)
+      })
+      |> Map.put(:partial, diff.truncated)
+
+    if previous_version? do
+      # The previous version ignores `partial` and adopts the causal context as a whole.
+      # Send it an empty context: it then claims no entries it didn't receive. It also
+      # removes nothing, so removals only reach it once it runs this version.
+      %{delta | dots: MapSet.new(), cloud: MapSet.new()}
+    else
+      delta
+    end
   end
 
   defp handle_operation({function, [key | rest_args]}, state) do
